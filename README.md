@@ -147,12 +147,23 @@ This is suitable for shell scripts, batch files, or automation.
 | help | Show help |
 | exit | Exit the application |
 
+### Tab completion
+
+Press Tab at the command prompt to complete a command name. After a space
+following `cd`, `dl`, `ls`, or `lsr`, Tab looks up path candidates in S3.
+Paths starting with `/` are searched from the bucket root. Other paths are
+searched from the current directory.
+
+One match fills in the input without running the command. With no matches, the
+input stays as it is. Multiple matches scroll into the terminal output, and the
+prompt returns below the list with the input extended to the longest shared
+prefix. If there is no further text in common, the input and cursor stay in place.
+
 ## Planned Features
 
 The following features may be added in future releases.
 Implementation order is not fixed.
 
-- Tab completion
 - Case-insensitive search
 
 ## Philosophy
@@ -164,6 +175,9 @@ S3 Downloader is intentionally designed to solve one problem well:
 Advanced S3 operations should be handled by dedicated S3 management tools.
 
 ## Version History
+
+### 1.4.0
+- Added tab completion for commands and command arguments.
 
 ### 1.3.0
 - Added wildcard support for `ls` and `lsr` command arguments.

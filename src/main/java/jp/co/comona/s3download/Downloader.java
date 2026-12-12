@@ -11,10 +11,17 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Properties;
+import java.util.SortedSet;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import org.jline.keymap.KeyMap;
+import org.jline.reader.Binding;
 import org.jline.reader.History.Entry;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
+import org.jline.reader.Reference;
 import org.jline.reader.impl.history.DefaultHistory;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
@@ -22,6 +29,7 @@ import org.jline.terminal.TerminalBuilder;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -49,6 +57,9 @@ public class Downloader {
 	private static final String DL = "dl";	// has 1 argument.
 	private static final char ASTERISK = '*';
 	private static final String DIR_SEPARATOR = "/";
+	private static final String COMPLETE_INPUT = "complete-s3-input";
+	private static final String[] COMMANDS = {CD, DL, EXIT, HELP, LS, LSR, PWD, SHORT_HELP};
+	private static final Pattern INPUT_PARTS = Pattern.compile("^(\\s*)(\\S*)(\\s*)(.*)$");
 
 	private final Properties properties;
 	private final String download;
@@ -122,7 +133,7 @@ public class Downloader {
 			}
 
 			while (true) {
-				String line = reader.readLine("input[/" + currentPrefix + "] $ ");
+				String line = readCommand(reader);
 				if (!EXIT.equals(line.trim())) {
 					execUserInput(line, reader);
 				} else {
@@ -133,6 +144,219 @@ public class Downloader {
 		}
 
 		return 0;
+	}
+
+	/**
+	 * Reads a command with Tab completion enabled for this prompt.
+	 * @param reader the line reader used by the interactive session
+	 * @return the command line submitted by the user
+	 */
+	private String readCommand(LineReader reader) {
+		String prompt = "input[/" + currentPrefix + "] $ ";
+		reader.getWidgets().put(COMPLETE_INPUT, () -> completeInput(reader, prompt));
+		KeyMap<Binding> keyMap = reader.getKeyMaps().get(LineReader.MAIN);
+		Binding previousTab = keyMap.getBound("\t");
+		keyMap.bind(new Reference(COMPLETE_INPUT), "\t");
+		try {
+			return reader.readLine(prompt);
+		} finally {
+			reader.getWidgets().remove(COMPLETE_INPUT);
+			keyMap.unbind("\t");
+			if (previousTab != null) {
+				keyMap.bind(previousTab, "\t");
+			}
+		}
+	}
+
+	/**
+	 * Completes a single match or extends the input to the shared prefix before listing matches.
+	 * @param reader the line reader holding the current input buffer
+	 * @param prompt the command prompt shown above the candidate list
+	 * @return whether the Tab key was handled
+	 */
+	private boolean completeInput(LineReader reader, String prompt) {
+		String input = reader.getBuffer().toString();
+		Matcher parts = INPUT_PARTS.matcher(input);
+		if (!parts.matches()) {
+			return true;
+		}
+
+		String command = parts.group(2);
+		SortedSet<String> candidates = new TreeSet<>();
+		String beforeCandidate;
+		boolean completingCommand = command.isEmpty() || parts.group(3).isEmpty();
+		if (completingCommand) {
+			beforeCandidate = parts.group(1);
+			for (String name : COMMANDS) {
+				if (name.startsWith(command)) {
+					candidates.add(name);
+				}
+			}
+		} else {
+			beforeCandidate = input.substring(0, parts.start(4));
+			try {
+				candidates = completePath(command, parts.group(4));
+			} catch (SdkException e) {
+				reader.printAbove("Could not load S3 completion candidates.");
+				return true;
+			}
+		}
+
+		if (candidates.size() == 1) {
+			String candidate = candidates.first();
+			reader.getBuffer().clear();
+			reader.getBuffer().write(beforeCandidate + candidate
+					+ (parts.group(3).isEmpty() ? " " : ""));
+			if ((candidate.startsWith("\"") && candidate.endsWith("/\""))
+					|| (candidate.startsWith("'") && candidate.endsWith("/'"))) {
+				reader.getBuffer().move(-1);
+			}
+		} else if (candidates.size() > 1) {
+			String typed = completingCommand ? command : parts.group(4);
+			String prefix = commonCandidatePrefix(candidates);
+			if (prefix.length() > unquotePath(typed).length()) {
+				String completed = formatPathCandidate(prefix, openingQuote(typed));
+				reader.getBuffer().clear();
+				reader.getBuffer().write(beforeCandidate + completed);
+				if (!completed.equals(prefix)) {
+					reader.getBuffer().move(-1);
+				}
+			}
+			reader.printAbove((prompt + input).replaceAll("\\p{Cc}", "?")
+					+ "\n" + String.join("\n", candidates));
+		}
+		return true;
+	}
+
+	/**
+	 * Finds the longest shared prefix of the candidates, ignoring enclosing quotes.
+	 * @param candidates the nonempty set of formatted candidates
+	 * @return the shared prefix, or an empty string if the candidates differ at the start
+	 */
+	private static String commonCandidatePrefix(SortedSet<String> candidates) {
+		String first = unquotePath(candidates.first());
+		int length = first.length();
+		for (String candidate : candidates) {
+			String path = unquotePath(candidate);
+			int index = 0;
+			while (index < length && index < path.length() && first.codePointAt(index) == path.codePointAt(index)) {
+				index += Character.charCount(first.codePointAt(index));
+			}
+			length = index;
+		}
+		return first.substring(0, length);
+	}
+
+	/**
+	 * Looks up matching S3 paths at the requested directory level.
+	 * @param command the command that determines which kinds of paths to include
+	 * @param argument the path typed so far, including any quotes
+	 * @return sorted, unique candidates formatted for insertion into the command line
+	 */
+	private SortedSet<String> completePath(String command, String argument) {
+		SortedSet<String> candidates = new TreeSet<>();
+		boolean listCommand = LS.equals(command) || LSR.equals(command);
+		if (!CD.equals(command) && !DL.equals(command) && !listCommand) {
+			return candidates;
+		}
+
+		String quote = openingQuote(argument);
+		String path = unquotePath(argument);
+		if (listCommand && (path.indexOf(ASTERISK) >= 0 || path.indexOf('?') >= 0)) {
+			return candidates;
+		}
+
+		int nameStart = path.lastIndexOf(DIR_SEPARATOR) + 1;
+		String directory = path.substring(0, nameStart);
+		String name = path.substring(nameStart);
+		String parent;
+		if (DL.equals(command)) {
+			// Download uses the object key literally, including any internal slashes.
+			parent = directory.startsWith(DIR_SEPARATOR) ? directory.substring(1)
+					: (currentPrefix.isEmpty() ? "" : currentPrefix + DIR_SEPARATOR) + directory;
+		} else {
+			parent = resolveTargetPrefix(currentPrefix, directory);
+			if (parent == null) {
+				return candidates;
+			}
+			if (!parent.isEmpty()) {
+				parent += DIR_SEPARATOR;
+			}
+		}
+
+		ListObjectsV2Request request = ListObjectsV2Request.builder()
+				.bucket(bucket)
+				.prefix(parent + name)
+				.delimiter(DIR_SEPARATOR)
+				.build();
+		for (ListObjectsV2Response response : s3.listObjectsV2Paginator(request)) {
+			for (CommonPrefix prefix : response.commonPrefixes()) {
+				addPathCandidate(candidates, directory + prefix.prefix().substring(parent.length()), quote, listCommand);
+			}
+			if (!CD.equals(command)) {
+				for (S3Object object : response.contents()) {
+					String key = object.key();
+					if (!key.endsWith(DIR_SEPARATOR) && key.length() > parent.length()) {
+						addPathCandidate(candidates, directory + key.substring(parent.length()), quote, listCommand);
+					}
+				}
+			}
+		}
+		return candidates;
+	}
+
+	/**
+	 * Adds a path that the command can accept, quoting it when needed for input.
+	 * @param candidates the set that collects formatted candidates
+	 * @param path the path in the relative or absolute form entered by the user
+	 * @param quote the user's opening quote, or an empty string for unquoted input
+	 * @param listCommand whether the command is ls or lsr and applies wildcard rules
+	 */
+	private static void addPathCandidate(SortedSet<String> candidates, String path, String quote, boolean listCommand) {
+		// Control characters cannot be safely printed or inserted into a single-line prompt.
+		if (path.chars().anyMatch(Character::isISOControl)
+				|| (listCommand && (path.indexOf(ASTERISK) >= 0 || path.indexOf('?') >= 0))) {
+			return;
+		}
+		candidates.add(formatPathCandidate(path, quote));
+	}
+
+	/**
+	 * Returns the leading quote, or an empty string for unquoted input.
+	 * @param argument the input or formatted path candidate
+	 * @return the opening quote if present
+	 */
+	private static String openingQuote(String argument) {
+		return argument.startsWith("\"") || argument.startsWith("'") ? argument.substring(0, 1) : "";
+	}
+
+	/**
+	 * Extracts the path text from quoted or unquoted input, including an unfinished quote.
+	 * @param argument the input or formatted path candidate
+	 * @return the path without its enclosing quotes
+	 */
+	private static String unquotePath(String argument) {
+		String quote = openingQuote(argument);
+		String trimmed = argument.trim();
+		if (quote.isEmpty()) {
+			return trimmed;
+		}
+		return trimmed.length() > 1 && trimmed.endsWith(quote)
+				? trimmed.substring(1, trimmed.length() - 1) : argument.substring(1);
+	}
+
+	/**
+	 * Wraps a path in the existing quote style or adds quotes when required.
+	 * @param path the unquoted path or shared prefix
+	 * @param quote the opening quote to preserve, or an empty string
+	 * @return the path formatted for the command line
+	 */
+	private static String formatPathCandidate(String path, String quote) {
+		if (quote.isEmpty() && (!openingQuote(path).isEmpty()
+				|| path.chars().anyMatch(Character::isWhitespace))) {
+			quote = "\"";
+		}
+		return quote + path + quote;
 	}
 
 	/**

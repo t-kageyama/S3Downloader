@@ -1,85 +1,30 @@
 package jp.co.comona.s3download;
 
-/**
- * list argument.
- * @author kageyama
- * @date: 2026/08/15
- */
-public class ListArgument {
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-	private boolean wildcard = false;
-	private String searchPrefix = null;
-	private String namePattern = null;
-	private boolean directory = false;
+/** Options and the original, possibly unfinished path shared by listing and completion. */
+final class ListArgument {
+	private static final Pattern OPTION = Pattern.compile("^-i(?:\\s+|$)");
+	private static final Pattern MISPLACED = Pattern.compile("\\s+-i(?:\\s|$)");
 
-	/**
-	 * constrcutor.
-	 */
-	protected ListArgument() {
-		super();
+	final boolean ignoreCase;
+	final String path;
+
+	private ListArgument(boolean ignoreCase, String path) {
+		this.ignoreCase = ignoreCase;
+		this.path = path;
 	}
 
-	/**
-	 * is wild card?
-	 * @return true if wild card.
-	 */
-	protected boolean isWildcard() {
-		return wildcard;
-	}
-
-	/**
-	 * set wild card.
-	 * @param wildcard true if wild card.
-	 */
-	protected void setWildcard(boolean wildcard) {
-		this.wildcard = wildcard;
-	}
-
-	/**
-	 * get search prefix.
-	 * @return search prefix.
-	 */
-	protected String getSearchPrefix() {
-		return searchPrefix;
-	}
-
-	/**
-	 * set search prefix.
-	 * @param searchPrefix search prefix.
-	 */
-	protected void setSearchPrefix(String searchPrefix) {
-		this.searchPrefix = searchPrefix;
-	}
-
-	/**
-	 * get name pattern.
-	 * @return name pattern
-	 */
-	protected String getNamePattern() {
-		return namePattern;
-	}
-
-	/**
-	 * set name pattern.
-	 * @param namePattern name pattern
-	 */
-	protected void setNamePattern(String namePattern) {
-		this.namePattern = namePattern;
-	}
-
-	/**
-	 * search directory?
-	 * @return true if search directory.
-	 */
-	protected boolean isDirectory() {
-		return directory;
-	}
-
-	/**
-	 * set search directory.
-	 * @param directory true if search directory.
-	 */
-	protected void setDirectory(boolean directory) {
-		this.directory = directory;
+	/** Parse options before removing quotes so that "-i" remains a literal name. */
+	static ListArgument parse(String input) {
+		Matcher option = OPTION.matcher(input);
+		boolean ignoreCase = option.find();
+		String path = ignoreCase ? input.substring(option.end()) : input;
+		if (!path.startsWith("\"") && !path.startsWith("'")
+				&& (path.startsWith("-") || MISPLACED.matcher(path).find())) {
+			return null;
+		}
+		return new ListArgument(ignoreCase, path);
 	}
 }

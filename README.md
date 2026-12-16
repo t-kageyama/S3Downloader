@@ -16,10 +16,12 @@ Japanese version: [README.ja.md](README.ja.md).
 5. [Configuration](#configuration)
 6. [Typical Workflow](#typical-workflow)
 7. [Commands](#commands)
-8. [Planned Features](#planned-features)
-9. [Philosophy](#philosophy)
-9. [Version History](#version-history)
-10. [License](#license)
+8. [Matching paths](#matching-paths)
+9. [Tab completion](#tab-completion)
+10. [Planned Features](#planned-features)
+11. [Philosophy](#philosophy)
+12. [Version History](#version-history)
+13. [License](#license)
 
 ## Overview
 
@@ -139,13 +141,25 @@ This is suitable for shell scripts, batch files, or automation.
 
 | Command | Description |
 |---------|-------------|
-| ls | List files and directories |
-| lsr | List recursively |
+| `ls [-i] [target-path]` | List files and directories |
+| `lsr [-i] [target-path]` | List recursively |
 | cd | Change current directory |
 | pwd | Show current directory |
 | dl | Download a file |
 | help | Show help |
 | exit | Exit the application |
+
+### Matching paths
+
+`ls -i Documents/*.pdf` ignores case in every supplied path component. If both
+`Documents/` and `documents/` exist, both are searched. Results retain their
+original spelling. Put `-i` before the path. Use `ls "-i"` or `ls ./-i` to
+look up a file named `-i`.
+
+One `*` in the last path component matches zero or more characters.
+`lsr -i Documents/*.pdf` traverses even directories whose names do not match
+and applies the same pattern at every depth. Only matches and their ancestors
+are displayed. Ignoring case and searching recursively can increase S3 requests.
 
 ### Tab completion
 
@@ -159,12 +173,17 @@ input stays as it is. Multiple matches scroll into the terminal output, and the
 prompt returns below the list with the input extended to the longest shared
 prefix. If there is no further text in common, the input and cursor stay in place.
 
+Tab after `ls -` or `lsr -` inserts `-i` followed by a space. With `-i`,
+completion preserves typed characters and prefers lowercase at each new position
+where a candidate uses it. Given `INTERNET`, `interNIC`, and `international`,
+`ls -i IN` completes to `ls -i INtern`.
+
 ## Planned Features
 
 The following features may be added in future releases.
 Implementation order is not fixed.
 
-- Case-insensitive search
+- A function to pause scrolling to fit the screen size (similar to the ‘more’ shell command)
 
 ## Philosophy
 
@@ -175,6 +194,10 @@ S3 Downloader is intentionally designed to solve one problem well:
 Advanced S3 operations should be handled by dedicated S3 management tools.
 
 ## Version History
+
+### 1.5.0
+- Added `-i` to `ls` and `lsr` for case-insensitive path matching and tab completion.
+- Fixed a bug where `lsr` did not apply wildcard matching recursively to all subdirectories.
 
 ### 1.4.0
 - Added tab completion for commands and command arguments.

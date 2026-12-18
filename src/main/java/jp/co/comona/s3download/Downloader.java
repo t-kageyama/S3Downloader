@@ -67,17 +67,14 @@ public class Downloader {
 	private String bucket = null;
 	private File downloadDir = null;
 	private String currentPrefix = "";
-	private ListArgument listArg = null;
 
 	/**
 	 * constructor.
-	 * @param propertiesPath properties file path.
+	 * @param properties connection settings.
 	 * @param download download s3 file path.
-	 * @throws IOException 
 	 */
-	private Downloader(String propertiesPath, String download) throws IOException {
-		super();
-		properties = prepareProperties(propertiesPath);
+	Downloader(Properties properties, String download) {
+		this.properties = properties;
 		this.download = download;
 	}
 
@@ -174,7 +171,7 @@ public class Downloader {
 	 * @param prompt the command prompt shown above the candidate list
 	 * @return whether the Tab key was handled
 	 */
-	private boolean completeInput(LineReader reader, String prompt) {
+	boolean completeInput(LineReader reader, String prompt) {
 		String input = reader.getBuffer().toString();
 		Matcher parts = INPUT_PARTS.matcher(input);
 		if (!parts.matches()) {
@@ -184,6 +181,8 @@ public class Downloader {
 		String command = parts.group(2);
 		SortedSet<String> candidates = new TreeSet<>();
 		String beforeCandidate;
+		String typed = command;
+		boolean ignoreCase = false;
 		boolean completingCommand = command.isEmpty() || parts.group(3).isEmpty();
 		if (completingCommand) {
 			beforeCandidate = parts.group(1);
@@ -194,8 +193,24 @@ public class Downloader {
 			}
 		} else {
 			beforeCandidate = input.substring(0, parts.start(4));
+			typed = parts.group(4);
+			if (LS.equals(command) || LSR.equals(command)) {
+				// Complete the option locally, leaving the next Tab for path lookup.
+				if ("-".equals(typed) || "-i".equals(typed)) {
+					reader.getBuffer().clear();
+					reader.getBuffer().write(beforeCandidate + "-i ");
+					return true;
+				}
+				ListArgument arg = ListArgument.parse(typed);
+				if (arg == null) {
+					return true;
+				}
+				ignoreCase = arg.ignoreCase;
+				typed = arg.path;
+				beforeCandidate = input.substring(0, input.length() - typed.length());
+			}
 			try {
-				candidates = completePath(command, parts.group(4));
+				candidates = completePath(command, typed, ignoreCase);
 			} catch (SdkException e) {
 				reader.printAbove("Could not load S3 completion candidates.");
 				return true;
@@ -204,6 +219,10 @@ public class Downloader {
 
 		if (candidates.size() == 1) {
 			String candidate = candidates.first();
+			if (ignoreCase) {
+				String path = commonCandidatePrefix(candidates, unquotePath(typed), true);
+				candidate = formatPathCandidate(path, openingQuote(candidate));
+			}
 			reader.getBuffer().clear();
 			reader.getBuffer().write(beforeCandidate + candidate
 					+ (parts.group(3).isEmpty() ? " " : ""));
@@ -212,10 +231,13 @@ public class Downloader {
 				reader.getBuffer().move(-1);
 			}
 		} else if (candidates.size() > 1) {
-			String typed = completingCommand ? command : parts.group(4);
-			String prefix = commonCandidatePrefix(candidates);
+			String prefix = commonCandidatePrefix(candidates, unquotePath(typed), ignoreCase);
 			if (prefix.length() > unquotePath(typed).length()) {
-				String completed = formatPathCandidate(prefix, openingQuote(typed));
+				String quote = openingQuote(typed);
+				if (quote.isEmpty() && prefix.startsWith("-") && (LS.equals(command) || LSR.equals(command))) {
+					quote = "\"";
+				}
+				String completed = formatPathCandidate(prefix, quote);
 				reader.getBuffer().clear();
 				reader.getBuffer().write(beforeCandidate + completed);
 				if (!completed.equals(prefix)) {
@@ -228,32 +250,34 @@ public class Downloader {
 		return true;
 	}
 
-	/**
-	 * Finds the longest shared prefix of the candidates, ignoring enclosing quotes.
-	 * @param candidates the nonempty set of formatted candidates
-	 * @return the shared prefix, or an empty string if the candidates differ at the start
-	 */
-	private static String commonCandidatePrefix(SortedSet<String> candidates) {
-		String first = unquotePath(candidates.first());
-		int length = first.length();
+	/** Extend only the untyped suffix, preferring a lowercase spelling seen in the candidates. */
+	static String commonCandidatePrefix(SortedSet<String> candidates, String typed, boolean ignoreCase) {
+		String prefix = unquotePath(candidates.first());
+		if (ignoreCase) {
+			// Keep the user's spelling even when only one object matches.
+			prefix = typed + prefix.substring(typed.length());
+		}
 		for (String candidate : candidates) {
 			String path = unquotePath(candidate);
-			int index = 0;
-			while (index < length && index < path.length() && first.codePointAt(index) == path.codePointAt(index)) {
-				index += Character.charCount(first.codePointAt(index));
+			int index = ignoreCase ? typed.length() : 0;
+			StringBuilder shared = new StringBuilder(prefix.substring(0, index));
+			while (index < prefix.length() && index < path.length()) {
+				int first = prefix.codePointAt(index);
+				int other = path.codePointAt(index);
+				int width = Character.charCount(first);
+				if (first != other && (!ignoreCase || !prefix.regionMatches(true, index, path, index, width))) {
+					break;
+				}
+				shared.appendCodePoint(Character.isLowerCase(other) ? other : first);
+				index += width;
 			}
-			length = index;
+			prefix = shared.toString();
 		}
-		return first.substring(0, length);
+		return prefix;
 	}
 
-	/**
-	 * Looks up matching S3 paths at the requested directory level.
-	 * @param command the command that determines which kinds of paths to include
-	 * @param argument the path typed so far, including any quotes
-	 * @return sorted, unique candidates formatted for insertion into the command line
-	 */
-	private SortedSet<String> completePath(String command, String argument) {
+	/** Look up partial names in every matching directory, preserving the typed path. */
+	SortedSet<String> completePath(String command, String argument, boolean ignoreCase) {
 		SortedSet<String> candidates = new TreeSet<>();
 		boolean listCommand = LS.equals(command) || LSR.equals(command);
 		if (!CD.equals(command) && !DL.equals(command) && !listCommand) {
@@ -269,35 +293,32 @@ public class Downloader {
 		int nameStart = path.lastIndexOf(DIR_SEPARATOR) + 1;
 		String directory = path.substring(0, nameStart);
 		String name = path.substring(nameStart);
-		String parent;
+		List<String> parents;
 		if (DL.equals(command)) {
 			// Download uses the object key literally, including any internal slashes.
-			parent = directory.startsWith(DIR_SEPARATOR) ? directory.substring(1)
-					: (currentPrefix.isEmpty() ? "" : currentPrefix + DIR_SEPARATOR) + directory;
+			parents = new ArrayList<>();
+			parents.add(directory.startsWith(DIR_SEPARATOR) ? directory.substring(1)
+					: (currentPrefix.isEmpty() ? "" : currentPrefix + DIR_SEPARATOR) + directory);
 		} else {
-			parent = resolveTargetPrefix(currentPrefix, directory);
-			if (parent == null) {
-				return candidates;
-			}
-			if (!parent.isEmpty()) {
-				parent += DIR_SEPARATOR;
-			}
+			parents = resolveDirectories(directory, ignoreCase);
 		}
 
-		ListObjectsV2Request request = ListObjectsV2Request.builder()
-				.bucket(bucket)
-				.prefix(parent + name)
-				.delimiter(DIR_SEPARATOR)
-				.build();
-		for (ListObjectsV2Response response : s3.listObjectsV2Paginator(request)) {
-			for (CommonPrefix prefix : response.commonPrefixes()) {
-				addPathCandidate(candidates, directory + prefix.prefix().substring(parent.length()), quote, listCommand);
-			}
-			if (!CD.equals(command)) {
-				for (S3Object object : response.contents()) {
-					String key = object.key();
-					if (!key.endsWith(DIR_SEPARATOR) && key.length() > parent.length()) {
-						addPathCandidate(candidates, directory + key.substring(parent.length()), quote, listCommand);
+		for (String parent : parents) {
+			// A case-sensitive S3 prefix would discard valid variants before completion.
+			for (ListObjectsV2Response response : pages(ignoreCase ? parent : parent + name)) {
+				for (CommonPrefix prefix : response.commonPrefixes()) {
+					String entry = prefix.prefix().substring(parent.length());
+					if (entry.regionMatches(ignoreCase, 0, name, 0, name.length())) {
+						addPathCandidate(candidates, directory + entry, quote, listCommand);
+					}
+				}
+				if (!CD.equals(command)) {
+					for (S3Object object : response.contents()) {
+						String entry = object.key().substring(parent.length());
+						if (!entry.isEmpty() && !entry.endsWith(DIR_SEPARATOR)
+								&& entry.regionMatches(ignoreCase, 0, name, 0, name.length())) {
+							addPathCandidate(candidates, directory + entry, quote, listCommand);
+						}
 					}
 				}
 			}
@@ -317,6 +338,10 @@ public class Downloader {
 		if (path.chars().anyMatch(Character::isISOControl)
 				|| (listCommand && (path.indexOf(ASTERISK) >= 0 || path.indexOf('?') >= 0))) {
 			return;
+		}
+		// Quote option-like keys so accepting a candidate cannot change the command.
+		if (listCommand && path.startsWith("-") && quote.isEmpty()) {
+			quote = "\"";
 		}
 		candidates.add(formatPathCandidate(path, quote));
 	}
@@ -363,10 +388,9 @@ public class Downloader {
 	 * execute user input.
 	 * @param line user input line.
 	 * @param reader user input line reader.
-	 * @return true when user selected exit.
 	 * @throws IOException 
 	 */
-	private void execUserInput(String line, LineReader reader) throws IOException {
+	void execUserInput(String line, LineReader reader) throws IOException {
 		String trimmed = line.trim();
 		if (!trimmed.isEmpty()) {	// do user input.
 			boolean unknownCommand = false;
@@ -374,15 +398,11 @@ public class Downloader {
 				printHelp();
 			} else if (PWD.equals(trimmed)) {
 				System.out.println(DIR_SEPARATOR + currentPrefix);
-			} else if (LS.equals(trimmed)) {
-				listDirectory(null, false);
-				listArg = null;
-			} else if (LSR.equals(trimmed)) {
-				listDirectory(null, true);
-				listArg = null;
 			} else {
 				String[] splits = trimmed.split("\\s+");
-				if (splits.length > 1) {
+				if (LS.equals(splits[0]) || LSR.equals(splits[0])) {
+					unknownCommand = !listDirectory(trimmed, LSR.equals(splits[0]));
+				} else if (splits.length > 1) {
 					if (CD.equals(splits[0])) {
 						changeDirectory(trimmed);
 					} else if (DL.equals(splits[0])) {
@@ -393,16 +413,6 @@ public class Downloader {
 							String fileName = trimmed.substring(DL.length()).trim();
 							System.out.println("file: " + fileName + " not found.");
 						}
-					} else if (LS.equals(splits[0])) {	// ls command with argument.
-						if (!listDirectory(trimmed, false)) {
-							unknownCommand = true;
-						}
-						listArg = null;
-					} else if (LSR.equals(splits[0])) {	// lsr command with argument.
-						if (!listDirectory(trimmed, true)) {
-							unknownCommand = true;
-						}
-						listArg = null;
 					} else {
 						unknownCommand = true;
 					}
@@ -418,231 +428,112 @@ public class Downloader {
 		}
 	}
 
-	/**
-	 * list directory.
-	 * @param userInput user input. null if current directory.
-	 * @param recursive true if recursive.
-	 * @return true if valid command.
-	 * @throws IOException 
-	 */
-	private boolean listDirectory(String userInput, boolean recursive) throws IOException {
-		listArg = createArgument(userInput, currentPrefix);
-		if (listArg == null) {
+	/** List a target, resolving every case variant of its parent path first. */
+	boolean listDirectory(String userInput, boolean recursive) {
+		String[] parts = userInput.split("\\s+", 2);
+		String input = parts.length == 2 ? parts[1] : "";
+		ListArgument arg = ListArgument.parse(input);
+		if (arg == null || (!openingQuote(arg.path).isEmpty()
+				&& (arg.path.length() == 1 || !arg.path.endsWith(openingQuote(arg.path))))) {
+			return false;
+		}
+		String path = removeQuote(arg.path);
+		if ((path.isEmpty() && !arg.path.isEmpty()) || path.indexOf('?') >= 0) {
 			return false;
 		}
 
-		list(listArg.getSearchPrefix(), recursive, 0, userInput != null);
+		boolean directory = path.endsWith(DIR_SEPARATOR);
+		String target = path.replaceFirst("/+$", "");
+		int start = target.lastIndexOf(DIR_SEPARATOR) + 1;
+		String name = target.substring(start);
+		if (target.indexOf(ASTERISK) != target.lastIndexOf(ASTERISK)
+				|| target.substring(0, start).indexOf(ASTERISK) >= 0
+				|| resolveTargetPrefix(currentPrefix, path) == null) {
+			return false;
+		}
+
+		// A trailing slash lists the contents of a directory. A wildcard with
+		// a trailing slash instead filters directory names at each level.
+		boolean contents = name.isEmpty() || name.equals(".") || name.equals("..")
+				|| (directory && name.indexOf(ASTERISK) < 0);
+		NameMatcher filter = contents ? null : new NameMatcher(name, arg.ignoreCase, directory);
+		String parent = contents ? path : target.substring(0, start);
+		List<String> parents = resolveDirectories(parent, arg.ignoreCase);
+		for (String prefix : parents) {
+			// Distinguish identical leaf names reached through different case variants.
+			DirectoryList output = new DirectoryList(null, parents.size() > 1 ? "/" + prefix : "");
+			list(prefix, recursive, filter, output);
+		}
 		return true;
 	}
 
-	/**
-	 * create list argument.
-	 * @param userInput
-	 * @param currentPrefix
-	 * @return list argument class. null if invalid argument.
-	 */
-	private static ListArgument createArgument(String userInput, String currentPrefix) {
-		ListArgument arg = new ListArgument();
-		arg.setSearchPrefix(currentPrefix.isEmpty() ? "" : currentPrefix + DIR_SEPARATOR);
+	/** Resolve only the user-supplied components, keeping the current directory literal. */
+	private List<String> resolveDirectories(String path, boolean ignoreCase) {
+		List<String> parents = new ArrayList<>();
+		ResolvedPath resolved = resolvePath(currentPrefix, path);
+		if (resolved == null) {
+			return parents;
+		}
+		if (!ignoreCase) {
+			parents.add(resolved.prefix());
+			return parents;
+		}
 
-		if (userInput != null) {	// list with argument.
-			String[] splits = userInput.split("\\s+");
-			String argument = removeQuote(userInput.substring(splits[0].length()).trim());
-			if (!argument.isEmpty()) {
-				int index = argument.indexOf('?');
-				if (index > -1) {
-					return null;
-				}
-
-				boolean fromRoot = false;
-				splits = argument.split(DIR_SEPARATOR);
-				if ((splits.length > 0) && argument.endsWith(DIR_SEPARATOR) && (".".equals(splits[splits.length - 1]) || "..".equals(splits[splits.length - 1]))) {
-					argument = argument.substring(0, argument.length() - 1);	// convert "./" -> ".", "../" -> "..".
-				} else {
-					if (splits.length == 0) {
-						boolean hasNoSlash = argument.matches("[^/]+");	// check argument contains other than "/".
-						if (!hasNoSlash) {	// list root directory.
-							argument = "";
-							fromRoot = true;
+		// Only user-supplied components may expand into multiple S3 prefixes.
+		parents.add(resolved.base);
+		for (String part : resolved.components) {
+			List<String> next = new ArrayList<>();
+			for (String parent : parents) {
+				for (ListObjectsV2Response page : pages(parent)) {
+					for (CommonPrefix child : page.commonPrefixes()) {
+						String prefix = child.prefix();
+						if (prefix.substring(parent.length()).equalsIgnoreCase(part + DIR_SEPARATOR)) {
+							next.add(prefix);
 						}
-					} else {
-						fromRoot = argument.startsWith(DIR_SEPARATOR);
 					}
 				}
-
-				index = argument.indexOf(ASTERISK);	// currently not supporting wild card.
-				if (index > -1) {
-					int lastIndex = argument.lastIndexOf(ASTERISK);
-					if (lastIndex != index) {	// only 1 asterisk allowed.
-						return null;
-					}
-					index = splits[splits.length - 1].indexOf(ASTERISK);
-					if (index < 0) {
-						return null;	// only last name can be wild card.
-					}
-
-					arg.setWildcard(true);	// wild card search.
-				}
-
-				String nextPrefix = resolveTargetPrefix(fromRoot ? "" : currentPrefix, argument);
-				if (nextPrefix != null) {
-					if (argument.endsWith(DIR_SEPARATOR)) {
-						arg.setDirectory(true);
-					}
-					if (arg.isWildcard()) {
-						splits = nextPrefix.split(DIR_SEPARATOR);
-						arg.setNamePattern(splits[splits.length - 1]);
-						int lastIndex = nextPrefix.lastIndexOf(DIR_SEPARATOR);
-						String searchPrefix = lastIndex > -1 ? nextPrefix.substring(0, lastIndex) : "";
-						if (!searchPrefix.isEmpty() && !searchPrefix.endsWith(DIR_SEPARATOR)) {
-							searchPrefix += DIR_SEPARATOR;
-						}
-						arg.setSearchPrefix(searchPrefix);
-					} else {
-						String searchPrefix = nextPrefix;
-						if (arg.isDirectory()) {
-							searchPrefix += DIR_SEPARATOR;
-						}
-						arg.setSearchPrefix(searchPrefix);
-					}
-				} else {
-					return null;	// path resolve failed.
-				}
-			} else {
-				return null;	// empty argument.
 			}
+			parents = next;
 		}
-
-		return arg;
+		return parents;
 	}
 
-	/**
-	 * list directory.
-	 * @param searchPrefix search prefix.
-	 * @param recursive true if recursive.
-	 * @param depth of next list.
-	 * @param hasArgument list command has argument.
-	 */
-	protected void list(String searchPrefix, boolean recursive, int depth, boolean hasArgument) {
-		ListObjectsV2Request request = ListObjectsV2Request.builder()
-				.bucket(bucket)
-				.prefix(searchPrefix)
-				.delimiter(DIR_SEPARATOR)
-				.build();
+	/** Fetch one level at a time, including all pages of large directories. */
+	Iterable<ListObjectsV2Response> pages(String prefix) {
+		return s3.listObjectsV2Paginator(ListObjectsV2Request.builder()
+				.bucket(bucket).prefix(prefix).delimiter(DIR_SEPARATOR).build());
+	}
 
-		DirectoryList dirList = new DirectoryList(searchPrefix, this);
-		dirList.setRecursive(recursive);
-		dirList.setDepth(depth);
-		dirList.setHasArgument(hasArgument);
-
-		String searchName = null;
-		if (hasArgument && !searchPrefix.endsWith(DIR_SEPARATOR) && (depth == 0) && !listArg.isWildcard()) {
-			String[] searchNames = searchPrefix.split(DIR_SEPARATOR);
-			searchName = searchNames[searchNames.length - 1];
-			if (searchName.isEmpty()) {
-				searchName = null;
-			}
-		}
-
-		for (ListObjectsV2Response response : s3.listObjectsV2Paginator(request)) {
-			for (CommonPrefix cmnPrefix : response.commonPrefixes()) {
-				if (searchName == null) {
-					if (isListTargetDir(cmnPrefix, depth)) {
-						dirList.addDirectory(cmnPrefix);
-					}
-				} else {
-					String path = cmnPrefix.prefix();
-					String[] names = path.split(DIR_SEPARATOR);
-					if (searchName.equals(names[names.length - 1])) {
-						dirList.addDirectory(cmnPrefix);
-						dirList.setHitDirectory(true);
-					}
+	/** Traverse independently of display filtering so unmatched parents cannot hide matches. */
+	private void list(String parent, boolean recursive, NameMatcher filter, DirectoryList output) {
+		boolean wildcard = filter != null && filter.isWildcard();
+		// S3 prefix filtering is case-sensitive. Only narrow literal, case-sensitive requests.
+		String prefix = filter != null && !wildcard && !filter.ignoreCase ? parent + filter.pattern : parent;
+		for (ListObjectsV2Response page : pages(prefix)) {
+			for (CommonPrefix child : page.commonPrefixes()) {
+				String entry = child.prefix().substring(parent.length());
+				boolean match = filter == null || filter.matches(entry.substring(0, entry.length() - 1));
+				DirectoryList branch = new DirectoryList(output, entry);
+				if (match) {
+					branch.show();
+				}
+				// Reapply the wildcard at every depth, even under a matching directory.
+				boolean exactDirectory = filter != null && !wildcard && match;
+				if (exactDirectory || (recursive && (wildcard || match))) {
+					list(child.prefix(), recursive, wildcard ? filter : null, branch);
 				}
 			}
-
-			for (S3Object s3Obj : response.contents()) {
-				if (searchPrefix.equals(s3Obj.key())) {	// .
-					if (searchName == null) {	// do not 'continue' when argument specified.
-						continue;
-					}
+			for (S3Object object : page.contents()) {
+				if (object.key().equals(parent)) {
+					continue;
 				}
-				if (searchName == null) {
-					if (isTargetFile(s3Obj, depth)) {
-						dirList.addFile(s3Obj);
-					}
-				} else {
-					String path = s3Obj.key();
-					String[] names = path.split(DIR_SEPARATOR);
-					if (searchName.equals(names[names.length - 1])) {
-						dirList.addFile(s3Obj);
-					}
+				String name = object.key().substring(parent.length());
+				if (filter == null || (!filter.directoryOnly && filter.matches(name))) {
+					output.addFile(name, object);
 				}
 			}
 		}
-
-		dirList.print();
-	}
-
-	/**
-	 * is target directory?
-	 * @param cmnPrefix S3 directory object.
-	 * @param depth depth of list.
-	 * @return true if target.
-	 */
-	private boolean isListTargetDir(CommonPrefix cmnPrefix, int depth) {
-		boolean target = true;
-		if ((depth == 0) && listArg.isWildcard()) {
-			String path = cmnPrefix.prefix();
-			target = isTargetNameForWildcard(path);
-		}		
-
-		return target;
-	}
-
-	/**
-	 * is target file?
-	 * @param s3Obj S3 file object.
-	 * @param depth depth of list.
-	 * @return true if target.
-	 */
-	private boolean isTargetFile(S3Object s3Obj, int depth) {
-		boolean target = true;
-		if ((depth == 0) && listArg.isWildcard()) {
-			if (listArg.isDirectory()) {
-				target = false;
-			} else {
-				String path = s3Obj.key();
-				target = isTargetNameForWildcard(path);
-			}
-		}		
-
-		return target;
-	}
-
-	/**
-	 * is target name for wild card?
-	 * @param key S3 full path name.
-	 * @return true if target.
-	 */
-	private boolean isTargetNameForWildcard(String key) {
-		String[] names = key.split(DIR_SEPARATOR);
-		String name = names[names.length - 1];
-		int index = listArg.getNamePattern().indexOf(ASTERISK);
-		assert(index > -1);
-		if (index > 0) {
-			String start = listArg.getNamePattern().substring(0, index);
-			if (!name.startsWith(start)) {
-				return false;
-			}
-		}
-		if (index < listArg.getNamePattern().length() - 1) {
-			String end = listArg.getNamePattern().substring(index + 1);
-			if (!name.endsWith(end)) {
-				return false;
-			}
-		}
-
-		return true;
+		output.printFiles();
 	}
 
 	/**
@@ -685,44 +576,53 @@ public class Downloader {
 	 * @param userInput user input.
 	 * @return next target prefix. null if user input was wrong.
 	 */
-	private static String resolveTargetPrefix(String currentPrefix, String userInput) {
-		Deque<String> target = new ArrayDeque<>();
+	static String resolveTargetPrefix(String currentPrefix, String userInput) {
+		ResolvedPath path = resolvePath(currentPrefix, userInput);
+		return path == null ? null : path.key();
+	}
 
-		if (!userInput.startsWith(DIR_SEPARATOR) && !currentPrefix.isEmpty()) {
-			for (String part : currentPrefix.split(DIR_SEPARATOR)) {
-				if (!part.isEmpty()) {
-					target.addLast(part);
-				}
-			}
+	/** Separate the literal working directory from the names supplied by the user. */
+	private static final class ResolvedPath {
+		private String base;
+		private final Deque<String> components = new ArrayDeque<>();
+
+		ResolvedPath(String directory) {
+			base = directory.isEmpty() ? "" : directory + DIR_SEPARATOR;
 		}
 
-		String input = userInput.startsWith(DIR_SEPARATOR) ? userInput.substring(1) : userInput;
+		String prefix() {
+			return components.isEmpty() ? base : base + String.join(DIR_SEPARATOR, components) + DIR_SEPARATOR;
+		}
 
-		for (String part : input.split(DIR_SEPARATOR, -1)) {
-			if (part.isEmpty()) {
+		String key() {
+			String prefix = prefix();
+			return prefix.isEmpty() ? "" : prefix.substring(0, prefix.length() - 1);
+		}
+	}
+
+	/** Normalize before looking up any components, including paths containing "..". */
+	private static ResolvedPath resolvePath(String currentPrefix, String input) {
+		ResolvedPath path = new ResolvedPath(input.startsWith(DIR_SEPARATOR) ? "" : currentPrefix);
+		for (String part : input.split(DIR_SEPARATOR)) {
+			if (part.isEmpty() || ".".equals(part)) {
 				continue;
 			}
-
-			if (".".equals(part)) {
-				continue;
-			}
-
 			if ("..".equals(part)) {
-				if (target.isEmpty()) {
+				if (!path.components.isEmpty()) {
+					path.components.removeLast();
+				} else if (!path.base.isEmpty()) {
+					int slash = path.base.lastIndexOf(DIR_SEPARATOR, path.base.length() - 2);
+					path.base = path.base.substring(0, slash + 1);
+				} else {
 					return null;
 				}
-				target.removeLast();
-				continue;
-			}
-
-			if (part.matches("\\.{3,}")) {
+			} else if (part.matches("\\.{3,}")) {
 				return null;
+			} else {
+				path.components.addLast(part);
 			}
-
-			target.addLast(part);
 		}
-
-		return String.join(DIR_SEPARATOR, target);
+		return path;
 	}
 
 	/**
@@ -850,14 +750,22 @@ public class Downloader {
 	 * print help.
 	 */
 	private static void printHelp() {
-		System.out.println("help, ?            show this help.");
-		System.out.println("pwd                show the current directory (prefix).");
-		System.out.println("ls                 list the current directory (prefix).");
-		System.out.println("ls target-path     list the specified file or directory. One * wildcard is allowed.");
-		System.out.println("lsr                list the current directory (prefix) recursively.");
-		System.out.println("lsr target-path    list the specified file or directory recursively. One * wildcard is allowed.");
-		System.out.println("cd directory-path  change the current directory (prefix).");
-		System.out.println("dl file-path       download the specified file.");
+		System.out.println("help, ?                 show this help.");
+		System.out.println("pwd                     show the current directory (prefix).");
+		System.out.println("ls                      list the current directory (prefix).");
+		System.out.println("ls [-i] target-path     list the specified file or directory.");
+		System.out.println("lsr                     list the current directory (prefix) recursively.");
+		System.out.println("lsr [-i] target-path    list the specified file or directory recursively.");
+		System.out.println("cd directory-path       change the current directory (prefix).");
+		System.out.println("dl file-path            download the specified file.");
+		System.out.println();
+		System.out.println("Options for ls and lsr:");
+		System.out.println("  -i                    ignore case when matching names.");
+		System.out.println("                        Must be specified before target-path.");
+		System.out.println();
+		System.out.println("Wildcards for ls and lsr:");
+		System.out.println("  *                     match zero or more characters.");
+		System.out.println("                        Only one * is allowed in the last path component.");
 	}
 
 	/**
@@ -896,7 +804,7 @@ public class Downloader {
 
 		int result = 0;
 		try {
-			Downloader downloader = new Downloader(propertiesPath, download);
+			Downloader downloader = new Downloader(prepareProperties(propertiesPath), download);
 			result = downloader.exec();
 		} catch (Exception e) {
 			e.printStackTrace(System.err);

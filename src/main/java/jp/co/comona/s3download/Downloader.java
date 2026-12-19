@@ -788,8 +788,9 @@ public class Downloader {
 	 * @param args argument array.
 	 */
 	public static void main(String[] args) {
-		String help = CommandLineParser.parseArgument(args, "-?");
-		if (help != null) {
+		if (CommandLineParser.parseArgument(args, "--help") != null
+				|| CommandLineParser.parseArgument(args, "-h") != null
+				|| CommandLineParser.parseArgument(args, "-?") != null) {
 			doUsage();
 			return;
 		}
@@ -820,5 +821,6 @@ public class Downloader {
 	 */
 	private static void doUsage() {
 		System.out.println("Downloader -p properties-file-path [-d download-file-path-in-s3]");
+		System.out.println("Downloader --help | -h | '-?'");
 	}
 }

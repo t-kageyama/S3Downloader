@@ -73,6 +73,9 @@ mvn package
 
 The executable JAR will be generated in the `target` directory.
 
+Use `-h` or `--help` to display startup usage without a configuration file or an S3 connection.
+The `-?` option is still supported. Pass it as `'-?'` to prevent the shell from expanding `?` as a wildcard.
+
 ## Configuration
 
 Create a properties file such as:
@@ -194,6 +197,9 @@ S3 Downloader is intentionally designed to solve one problem well:
 Advanced S3 operations should be handled by dedicated S3 management tools.
 
 ## Version History
+
+### 1.5.1
+- Added `-h` and `--help` to display command-line usage. Both work without quoting in zsh, where an unquoted `-?` is treated as a wildcard. The existing `'-?'` option remains available.
 
 ### 1.5.0
 - Added `-i` to `ls` and `lsr` for case-insensitive path matching and tab completion.
